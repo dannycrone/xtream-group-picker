@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.env*
+options.json
+picker.json
+*.json.gz
+live-groups.csv
