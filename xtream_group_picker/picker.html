@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Xtream Group Picker</title>
+<style>
+:root{color-scheme:dark;font:16px system-ui;background:#111721;color:#eff5ff}
+body{max-width:850px;margin:2rem auto;padding:0 1rem}
+button,input,select{font:inherit;padding:.55rem;border:1px solid #68778b;border-radius:.35rem}
+button{cursor:pointer} #save{background:#a0e8c4;color:#102720;font-weight:bold}
+.bar{display:flex;gap:.5rem;flex-wrap:wrap;align-items:center;margin:1rem 0}
+#groups{max-height:55vh;overflow:auto;border:1px solid #68778b;border-radius:.5rem}
+.row{display:flex;gap:.8rem;align-items:center;padding:.65rem;border-bottom:1px solid #394353;cursor:pointer}
+.count{margin-left:auto;color:#b8c5d8;white-space:nowrap}
+.panel{border:1px solid #68778b;border-radius:.5rem;padding:1rem;margin:1rem 0}.panel h2{font-size:1.1rem;margin:0 0 .7rem}.muted{opacity:.55}#outcome{border-left:4px solid #a0e8c4;background:#1c302c;padding:1rem;line-height:1.6} small{display:block;color:#b8c5d8} p{color:#b8c5d8} #status{min-height:1.5em} input[type=checkbox]{accent-color:#a0e8c4}
+</style>
+<h1>Xtream Group Picker</h1>
+<div class="bar"><label>Catalogue <select id="kind"><option value="live">Live TV</option><option value="movies">Movies</option><option value="series">Series</option></select></label></div>
+<p>Live TV selections also filter the guide. Movies and Series have independent filters.</p>
+<div id="outcome" role="status"></div>
+<div id="vodOptions" class="panel" hidden>
+<h2>1. Filter titles by language</h2>
+
+<label><input id="english" type="checkbox"> English-labelled titles only</label>
+<p>This excludes DE, ES, PT and unlabelled releases. It uses provider title labels, not audio-track inspection. Only titles starting with EN or 4K-EN pass this filter. Unlabelled titles are excluded too.</p>
+<h2>2. Choose categories</h2>
+<label><input id="all" type="checkbox"> Include every category, subject to the language filter</label>
+<p>A tick allows a category; the language filter still applies to every title inside it.</p>
+<label><input id="hideEmpty" type="checkbox" checked> Hide categories with no matching titles</label>
+</div>
+<div class="bar"><label>Find categories <input id="search" type="search"></label><label><input id="selectedOnly" type="checkbox"> Selected only</label></div>
+<div class="bar"><button id="select">Include shown</button><button id="clear">Exclude shown</button><strong id="summary"></strong></div>
+<p id="listHint"></p><div id="groups"></div>
+<div class="bar"><label>Refresh every <input id="hours" type="number" min="1" max="168" value="12" style="width:4em"> hours</label><button id="save">Save all filters</button><button id="refresh">Fetch now</button></div>
+<p id="status" role="status"></p><p id="last"></p>
+<script>
+const el=id=>document.getElementById(id), models={};let dirty=false;
+const kind=()=>el('kind').value, current=()=>models[kind()];
+function selected(m,g){return m.keep===null||m.keep.includes(g.id)}
+function count(m,g){return m.english_only?g.english_count:g.count}
+function visible(){const m=current(),q=el('search').value.trim().toLowerCase();return m?m.groups.filter(g=>g.name.toLowerCase().includes(q)&&(kind()==='live'||!el('hideEmpty').checked||count(m,g)>0)&&(!el('selectedOnly').checked||selected(m,g))):[]}
+function materialize(m){if(m.keep===null)m.keep=m.groups.map(g=>g.id)}
+function render(){const m=current();if(!m)return;el('vodOptions').hidden=kind()==='live';el('all').checked=m.keep===null;el('english').checked=!!m.english_only;
+ const rows=visible().map(g=>{const row=document.createElement('label');row.className='row'+(count(m,g)===0?' muted':'');const box=document.createElement('input');box.type='checkbox';box.checked=selected(m,g);box.onchange=()=>{materialize(m);m.keep=box.checked?[...new Set([...m.keep,g.id])]:m.keep.filter(id=>id!==g.id);dirty=true;render()};const name=document.createElement('span');name.textContent=g.name;const n=document.createElement('span');n.className='count';n.textContent=count(m,g).toLocaleString()+(kind()==='live'?' channels':' matching titles');row.append(box,name,n);return row});el('groups').replaceChildren(...rows);if(!rows.length)el('groups').textContent=m.groups.length?'No categories match.':'Catalogue is loading; use Fetch now if needed.';
+ const picked=m.groups.filter(g=>selected(m,g));const total=picked.reduce((n,g)=>n+count(m,g),0);const active=picked.filter(g=>count(m,g)>0).length;el('outcome').textContent=(dirty?'Preview — unsaved changes. ':'Saved filters. ')+(kind()==='live'?total.toLocaleString()+' live channels from '+active+' groups. Guide filtered to match.':total.toLocaleString()+' '+(kind()==='movies'?'movies':'series')+' available to ARVIO from '+active+' categories. '+(m.english_only?'English-labelled titles only. DE, ES, PT and unlabelled titles are excluded.':'All title languages allowed.'));el('listHint').textContent=kind()==='live'?'Ticks choose the live groups in your lineup.':'Counts show titles that pass the language filter. Categories with 0 matching titles contribute nothing to ARVIO.';el('summary').textContent=active+' categories with content / '+picked.reduce((n,g)=>n+count(m,g),0).toLocaleString()+' '+(kind()==='live'?'channels':'titles')+(dirty?' · Unsaved':'');el('last').textContent=(m.updated?'Last successful refresh: '+new Date(m.updated*1000).toLocaleString():'No successful refresh yet.')+(m.error?' '+m.error:'');}
+async function load(k,force=false){const r=await fetch('state'+(k==='live'?'':'?kind='+k),{cache:'no-store'});if(!r.ok)throw Error();const data=await r.json();if(!models[k]||force){models[k]=data;if(k==='live')el('hours').value=data.hours}else{models[k].groups=data.groups;models[k].updated=data.updated;models[k].error=data.error}if(k===kind())render()}
+async function post(path,data){const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});if(!r.ok)throw Error()}
+el('kind').onchange=async()=>{el('search').value='';el('selectedOnly').checked=false;try{await load(kind());render()}catch{el('status').textContent='Could not load catalogue.'}};
+el('search').oninput=el('selectedOnly').onchange=el('hideEmpty').onchange=render;
+el('select').onclick=()=>{const m=current();materialize(m);m.keep=[...new Set([...m.keep,...visible().map(g=>g.id)])];dirty=true;render()};
+el('clear').onclick=()=>{const m=current(),ids=new Set(visible().map(g=>g.id));materialize(m);m.keep=m.keep.filter(id=>!ids.has(id));dirty=true;render()};
+el('all').onchange=()=>{current().keep=el('all').checked?null:[];dirty=true;render()};el('english').onchange=()=>{current().english_only=el('english').checked;dirty=true;render()};el('hours').oninput=()=>{dirty=true;render()};
+el('save').onclick=async()=>{if(!models.live||!el('hours').reportValidity())return;try{const data={keep:models.live.keep,hours:Number(el('hours').value)};for(const k of ['movies','series']){const m=models[k]||models.live[k];data[k]={keep:m.keep,english_only:m.english_only}}await post('settings',data);models.live.movies=data.movies;models.live.series=data.series;dirty=false;render();el('status').textContent='Saved from cached data. Refresh TV Data in ARVIO to replace its cached catalogue.'}catch{el('status').textContent='Could not save selections.'}};
+el('refresh').onclick=async()=>{try{await post('refresh',{});el('status').textContent='Refresh queued; last good data stays available.'}catch{el('status').textContent='Could not queue refresh.'}};
+load('live').catch(()=>el('status').textContent='Could not load status.');setInterval(()=>load(kind()).catch(()=>{}),5000);
+</script>

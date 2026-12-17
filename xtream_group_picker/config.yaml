@@ -1,0 +1,28 @@
+name: Xtream Group Picker
+version: "0.2.1"
+slug: xtream_group_picker
+description: Filter live TV and XMLTV for ARVIO while retaining Xtream movies and series.
+arch: [amd64, aarch64]
+init: false
+ingress: true
+ingress_port: 8098
+panel_title: Xtream Group Picker
+panel_icon: mdi:television-guide
+ports:
+  8099/tcp: 8099
+ports_description:
+  8099/tcp: Xtream login for ARVIO on your LAN
+options:
+  provider_url: ""
+  provider_username: ""
+  provider_password: ""
+  player_username: "arvio"
+  player_password: ""
+schema:
+  provider_url: str
+  provider_username: str
+  provider_password: password
+  player_username: match(^[A-Za-z0-9_-]+$)
+  player_password: password
+
+url: https://github.com/dannycrone/xtream-group-picker
