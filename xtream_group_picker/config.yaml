@@ -1,5 +1,5 @@
 name: Xtream Group Picker
-version: "0.2.1"
+version: "0.2.2"
 slug: xtream_group_picker
 description: Filter live TV and XMLTV for ARVIO while retaining Xtream movies and series.
 arch: [amd64, aarch64]

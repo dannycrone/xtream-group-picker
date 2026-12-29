@@ -1,3 +1,7 @@
+## 0.2.2
+
+- Compress cached guides and catalogues and filter XMLTV incrementally. Older cache files remain available for rollback.
+
 ## 0.2.1
 
 - Clear language and category controls with effective catalogue totals.

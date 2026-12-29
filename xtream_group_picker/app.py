@@ -1,3 +1,5 @@
+import base64
+import io
 import gzip
 import hmac
 import json
@@ -40,14 +42,75 @@ def filter_snapshot(snapshot, keep):
     categories = [g for g in snapshot["groups"] if str(g["category_id"]) in allowed]
     channels = [c for c in snapshot["channels"] if str(c.get("category_id")) in allowed]
     ids = {str(c.get("epg_channel_id") or "") for c in channels} - {""}
-    source = ET.fromstring(snapshot["guide"])
-    guide = ET.Element("tv", source.attrib)
-    for item in source:
-        if item.tag == "channel" and item.get("id") in ids:
-            guide.append(item)
-        elif item.tag == "programme" and item.get("channel") in ids:
-            guide.append(item)
-    return categories, channels, ET.tostring(guide, encoding="utf-8", xml_declaration=True)
+    # Only keep the current XMLTV entry in the parser tree.
+    output = io.BytesIO()
+    with gzip.GzipFile(fileobj=io.BytesIO(snapshot["guide"])) as stream:
+        events = ET.iterparse(stream, events=("start", "end"))
+        _, root = next(events)
+        if root.tag != "tv":
+            raise ValueError("Invalid guide")
+        header = ET.tostring(ET.Element("tv", root.attrib), encoding="utf-8",
+                             xml_declaration=True, short_empty_elements=False)
+        output.write(header[:-len(b"</tv>")])
+        depth = 0
+        has_programme = False
+        for event, item in events:
+            if event == "start":
+                depth += 1
+                continue
+            if depth == 1:
+                has_programme |= item.tag == "programme"
+                if ((item.tag == "channel" and item.get("id") in ids) or
+                        (item.tag == "programme" and item.get("channel") in ids)):
+                    output.write(ET.tostring(item, encoding="utf-8"))
+                root.remove(item)
+                item.clear()
+            depth -= 1
+        if not has_programme:
+            raise ValueError("Invalid or empty guide")
+    output.write(b"</tv>")
+    return categories, channels, output.getvalue()
+
+
+def pack_vod(entry):
+    # Bound the number of decoded titles held during a player request.
+    items = entry.pop("items")
+    blocks = []
+    for start in range(0, len(items), 256):
+        raw = json.dumps(items[start:start+256], ensure_ascii=False).encode()
+        blocks.append(gzip.compress(raw, compresslevel=1))
+    return dict(entry, blocks=blocks)
+
+
+def titles(entry):
+    for block in entry.get("blocks", []):
+        yield from json.loads(gzip.decompress(block))
+
+
+def encode(data):
+    return base64.b64encode(data).decode("ascii")
+
+
+def load_snapshot():
+    cache = SNAPSHOT.with_name("snapshot-v2.json.gz")
+    snapshot = read(cache if cache.exists() else SNAPSHOT, None)
+    if snapshot:
+        if "guide_gz" in snapshot:
+            snapshot["guide"] = base64.b64decode(snapshot.pop("guide_gz"))
+        else:
+            snapshot["guide"] = gzip.compress(snapshot["guide"].encode(), compresslevel=1)
+    return snapshot
+
+
+def load_vod():
+    cache = DATA / "vod-v2.json.gz"
+    entries = read(cache if cache.exists() else DATA / "vod.json.gz", {})
+    for kind, entry in entries.items():
+        if "items" in entry:
+            entries[kind] = pack_vod(entry)
+        else:
+            entry["blocks"] = [base64.b64decode(b) for b in entry["blocks"]]
+    return entries
 
 
 class Picker:
@@ -61,10 +124,10 @@ class Picker:
         if not re.fullmatch(r"[A-Za-z0-9_-]{12,}", password) or password == options["provider_password"]:
             raise ValueError("Set a distinct player_password with 12 or more letters, digits, underscores or hyphens.")
         self.settings = read(SETTINGS, {"keep": [], "hours": 12})
-        self.vod = read(DATA / "vod.json.gz", {})
+        self.vod = load_vod()
         for kind in ("movies", "series"):
             self.settings.setdefault(kind, {"keep": None, "english_only": False})
-        self.snapshot = read(SNAPSHOT, None)
+        self.snapshot = load_snapshot()
         self.result = filter_snapshot(self.snapshot, self.settings["keep"]) if self.snapshot else None
         self.error = ""
         self.lock = threading.Lock()
@@ -88,16 +151,13 @@ class Picker:
         if not groups or not channels or not isinstance(groups, list) or not isinstance(channels, list):
             raise ValueError("Invalid catalogue")
         guide = self.fetch("xmltv.php")
-        if guide.startswith(b"\x1f\x8b"):
-            guide = gzip.decompress(guide)
-        snapshot = dict(groups=groups, channels=channels, guide=guide.decode("utf-8-sig"),
-                        updated=int(time.time()))
-        root = ET.fromstring(snapshot["guide"])
-        if root.tag != "tv" or root.find("programme") is None:
-            raise ValueError("Invalid or empty guide")
+        if not guide.startswith(b"\x1f\x8b"):
+            guide = gzip.compress(guide, compresslevel=1)
+        snapshot = dict(groups=groups, channels=channels, guide=guide, updated=int(time.time()))
         with self.lock:
             result = filter_snapshot(snapshot, self.settings["keep"])
-            write(SNAPSHOT, snapshot)
+            write(SNAPSHOT.with_name("snapshot-v2.json.gz"), dict(groups=groups, channels=channels, guide_gz=encode(guide),
+                                 updated=snapshot["updated"]))
             self.snapshot, self.result, self.error = snapshot, result, ""
 
     def refresh_vod(self):
@@ -106,26 +166,37 @@ class Picker:
             items = self.api(action=list_action)
             if not isinstance(groups, list) or not isinstance(items, list) or not groups or not items:
                 raise ValueError("Invalid VOD catalogue")
-            entry = dict(groups=groups, items=items, updated=int(time.time()))
+            entry = pack_vod(dict(groups=groups, items=items, updated=int(time.time())))
+            del items
             with self.lock:
                 updated = dict(self.vod, **{kind: entry})
-                write(DATA / "vod.json.gz", updated)
+                write(DATA / "vod-v2.json.gz", {
+                    k: dict(v, blocks=[encode(b) for b in v["blocks"]])
+                    for k, v in updated.items()})
                 self.vod = updated
 
-    def vod_items(self, kind):
-        entry = self.vod.get(kind)
+    def vod_items(self, kind, category=None):
+        with self.lock:
+            entry = self.vod.get(kind)
+            settings = self.settings[kind]
         if not entry:
             return None
-        settings = self.settings[kind]
         allowed = settings["keep"]
-        return [item for item in entry["items"] if
+        if allowed is not None:
+            allowed = set(allowed)
+        return (item for item in titles(entry) if
+                (category is None or str(item.get("category_id")) == category) and
                 (allowed is None or str(item.get("category_id")) in allowed) and
-                (not settings["english_only"] or english_title(item.get("name", "")))]
+                (not settings["english_only"] or english_title(item.get("name", ""))))
 
     def vod_state(self, kind):
         entry = self.vod.get(kind, {})
-        counts = Counter(str(item.get("category_id")) for item in entry.get("items", []))
-        eligible = Counter(str(item.get("category_id")) for item in entry.get("items", []) if english_title(item.get("name", "")))
+        counts, eligible = Counter(), Counter()
+        for item in titles(entry):
+            category = str(item.get("category_id"))
+            counts[category] += 1
+            if english_title(item.get("name", "")):
+                eligible[category] += 1
         return dict(groups=[dict(id=str(g["category_id"]), name=g["category_name"], count=counts[str(g["category_id"])], english_count=eligible[str(g["category_id"])]) for g in entry.get("groups", [])],
                     updated=entry.get("updated"), **self.settings[kind])
 
@@ -157,7 +228,9 @@ class Picker:
                 if type(value.get("english_only")) is not bool:
                     raise ValueError("Invalid language rule")
                 settings[kind] = dict(keep=None if selected is None else sorted(set(selected)), english_only=value["english_only"])
-            result = filter_snapshot(self.snapshot, keep) if self.snapshot else None
+            result = self.result
+            if self.snapshot and settings["keep"] != self.settings["keep"]:
+                result = filter_snapshot(self.snapshot, keep)
             write(SETTINGS, settings)
             changed_schedule = hours != self.settings["hours"]
             self.settings, self.result = settings, result
@@ -294,14 +367,22 @@ class Handler(BaseHTTPRequestHandler):
             fields = {key: value for key, value in query.items()
                       if key in {"category_id", "vod_id", "series_id"} and value.isascii() and value.isdigit()}
             kind = "series" if "series" in action else "movies"
-            items = picker.vod_items(kind)
+            listing = action in {"get_vod_streams", "get_series"}
+            items = picker.vod_items(kind, fields.get("category_id") if listing else None)
             if items is None:
                 return self.reply({"error": "VOD catalogue is loading"}, 503)
-            categories = {str(i.get("category_id")) for i in items}
             if action.endswith("categories"):
+                categories = {str(i.get("category_id")) for i in items}
                 return self.reply([g for g in picker.vod[kind]["groups"] if str(g["category_id"]) in categories])
-            if action in {"get_vod_streams", "get_series"}:
-                return self.reply(clean_sources([i for i in items if not fields.get("category_id") or str(i.get("category_id")) == fields["category_id"]]))
+            if listing:
+                body = io.BytesIO()
+                body.write(b"[")
+                for index, item in enumerate(items):
+                    if index:
+                        body.write(b",")
+                    body.write(json.dumps(clean_sources(item)).encode())
+                body.write(b"]")
+                return self.send(body.getvalue())
             id_key = "series_id" if kind == "series" else "stream_id"
             requested = fields.get("series_id" if kind == "series" else "vod_id")
             if not any(str(i.get(id_key)) == requested for i in items):
